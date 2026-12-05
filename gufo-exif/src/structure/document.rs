@@ -63,6 +63,144 @@ impl<'a> Document<'a> {
         })
     }
 
+    pub fn insert_entry(&mut self, tag_ifd: TagIfd, value: Typed) -> Result<Vec<u8>, Error> {
+        use gufo_common::exif::Tag;
+
+        if self.entry(tag_ifd).is_some() {
+            return Err(Error::other("Entry already exists."));
+        }
+
+        let parent = match tag_ifd.ifd {
+            IfdId::Primary => None,
+            IfdId::Exif => Some((IfdId::Primary, Tag::EXIF_IFD_POINTER)),
+            IfdId::Gps => Some((IfdId::Primary, Tag::GPS_INFO_IFD_POINTER)),
+            IfdId::Interoperability => Some((IfdId::Exif, Tag::INTEROPERABILITY_IFD_POINTER)),
+            IfdId::Thumbnail | IfdId::MakerNote => {
+                return Err(Error::other(
+                    "Inserting entries in this IFD is not supported.",
+                ));
+            }
+        };
+
+        let Some((ifd_pos, ifd)) = self.ifds.get(&tag_ifd.ifd) else {
+            return Err(Error::other("Target IFD does not exist."));
+        };
+        let ifd_pos = *ifd_pos;
+        let old_entry_count = ifd.n_entries();
+        let new_entry_count = old_entry_count.checked_add(1).ok_or(Error::IndexOverflow)?;
+        let mut table = ifd.serialize();
+        let old_table_len = table.len();
+        let n_entries_size = self.n_entries_size;
+        let entry_size = self.entry_size;
+        let index_size = self.index_size;
+        let endieness = self.endieness;
+
+        let mut raw = self.serialize()?;
+        let table_end = ifd_pos
+            .checked_add(old_table_len)
+            .ok_or(Error::IndexOverflow)?;
+        if raw.len() < table_end {
+            return Err(Error::IndexOverflow);
+        }
+
+        let count_bytes = encode_count(new_entry_count, n_entries_size, endieness)?;
+        table[..n_entries_size].copy_from_slice(&count_bytes);
+
+        let encoded_value = value.serialize(endieness);
+        let count = value.count()?;
+        let mut new_entry = Vec::with_capacity(entry_size);
+        new_entry.extend_from_slice(&endieness.u16_to_bytes(tag_ifd.tag.0));
+        new_entry.extend_from_slice(&endieness.u16_to_bytes(value.type_().u16()));
+        new_entry.extend_from_slice(&encode_count(count, index_size, endieness)?);
+
+        if encoded_value.len() <= index_size {
+            new_entry.extend_from_slice(&encoded_value);
+            let padding = index_size
+                .checked_sub(encoded_value.len())
+                .ok_or(Error::IndexOverflow)?;
+            let padded_len = new_entry
+                .len()
+                .checked_add(padding)
+                .ok_or(Error::IndexOverflow)?;
+            new_entry.resize(padded_len, 0);
+        } else {
+            while raw.len() % 2 != 0 {
+                raw.push(0);
+            }
+            let value_offset = raw.len();
+            new_entry.extend_from_slice(&encode_count(value_offset, index_size, endieness)?);
+            raw.extend_from_slice(&encoded_value);
+        }
+        if new_entry.len() != entry_size {
+            return Err(Error::IndexOverflow);
+        }
+
+        let mut insertion_index = old_entry_count;
+        for index in 0..old_entry_count {
+            let start = index
+                .checked_mul(entry_size)
+                .and_then(|offset| n_entries_size.checked_add(offset))
+                .ok_or(Error::IndexOverflow)?;
+            let end = start.checked_add(2).ok_or(Error::IndexOverflow)?;
+            let tag = table.get(start..end).ok_or(Error::IndexOverflow)?;
+            let existing_tag = match endieness {
+                Endieness::Big => u16::from_be_bytes([tag[0], tag[1]]),
+                Endieness::Litte => u16::from_le_bytes([tag[0], tag[1]]),
+            };
+            if existing_tag > tag_ifd.tag.0 {
+                insertion_index = index;
+                break;
+            }
+        }
+        let insert_pos = insertion_index
+            .checked_mul(entry_size)
+            .and_then(|offset| n_entries_size.checked_add(offset))
+            .ok_or(Error::IndexOverflow)?;
+        table.splice(insert_pos..insert_pos, new_entry);
+
+        while raw.len() % 2 != 0 {
+            raw.push(0);
+        }
+        let new_ifd_pos = raw.len();
+        raw.extend_from_slice(&table);
+
+        if let Some((parent_ifd, parent_tag)) = parent {
+            let Some((parent_pos, _)) = self.ifds.get(&parent_ifd) else {
+                return Err(Error::other("Parent IFD does not exist."));
+            };
+            let parent_pos = *parent_pos;
+            let entry_index = self
+                .ifds
+                .get(&parent_ifd)
+                .and_then(|(_, ifd)| ifd.list_entry_relative_offset(parent_tag))
+                .ok_or_else(|| Error::other("Parent IFD pointer does not exist."))?;
+            let pointer_value_offset = entry_size
+                .checked_sub(index_size)
+                .ok_or(Error::IndexOverflow)?;
+            let pointer_pos = parent_pos
+                .checked_add(n_entries_size)
+                .and_then(|x| x.checked_add(entry_index.checked_mul(entry_size)?))
+                .and_then(|x| x.checked_add(pointer_value_offset))
+                .ok_or(Error::IndexOverflow)?;
+            let pointer_end = pointer_pos
+                .checked_add(index_size)
+                .ok_or(Error::IndexOverflow)?;
+            raw.get_mut(pointer_pos..pointer_end)
+                .ok_or(Error::IndexOverflow)?
+                .copy_from_slice(&encode_count(new_ifd_pos, index_size, endieness)?);
+        } else {
+            let pointer_pos: usize = if index_size == 4 { 4 } else { 8 };
+            let pointer_end = pointer_pos
+                .checked_add(index_size)
+                .ok_or(Error::IndexOverflow)?;
+            raw.get_mut(pointer_pos..pointer_end)
+                .ok_or(Error::IndexOverflow)?
+                .copy_from_slice(&encode_count(new_ifd_pos, index_size, endieness)?);
+        }
+
+        Ok(raw)
+    }
+
     pub fn serialize(&mut self) -> Result<Vec<u8>, Error> {
         let mut data = self
             .data
@@ -238,5 +376,21 @@ impl<'a> Document<'a> {
 
     pub fn ifds(&mut self) -> &mut BTreeMap<IfdId, (usize, Ifd<'a>)> {
         &mut self.ifds
+    }
+}
+
+fn encode_count(value: usize, size: usize, endieness: Endieness) -> Result<Vec<u8>, Error> {
+    match size {
+        2 => Ok(endieness.u16_to_bytes(value.try_into()?).to_vec()),
+        4 => Ok(endieness.u32_to_bytes(value.try_into()?).to_vec()),
+        8 => {
+            let value: u64 = value.try_into()?;
+            Ok(match endieness {
+                Endieness::Big => value.to_be_bytes(),
+                Endieness::Litte => value.to_le_bytes(),
+            }
+            .to_vec())
+        }
+        _ => Err(Error::IndexOverflow),
     }
 }
