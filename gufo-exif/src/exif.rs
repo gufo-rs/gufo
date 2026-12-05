@@ -26,6 +26,12 @@ impl<'a> Clone for Exif<'a, OwnedStore> {
 /// Data type on which [`Exif`] can be based
 pub trait Storage<'a> {
     fn access<T>(&self, f: impl FnOnce(&mut Document) -> T) -> T;
+
+    fn insert_entry(&mut self, _tag_ifd: TagIfd, _value: Typed) -> Result<(), Error> {
+        Err(Error::other(
+            "Inserting entries requires an owned EXIF buffer.",
+        ))
+    }
 }
 
 #[ouroboros::self_referencing]
@@ -40,6 +46,17 @@ pub struct OwnedStore {
 impl<'a> Storage<'a> for OwnedStore {
     fn access<T>(&self, f: impl FnOnce(&mut Document) -> T) -> T {
         self.with_document(|x| f(&mut x.lock().unwrap()))
+    }
+
+    fn insert_entry(&mut self, tag_ifd: TagIfd, value: Typed) -> Result<(), Error> {
+        let data = self.with_document(|document| document.lock().unwrap().serialize())?;
+        let mut data = data;
+        let mut document = Document::for_mut_slice(&mut data)?;
+        let data = document.insert_entry(tag_ifd, value)?;
+        *self = OwnedStore::try_new(data, |x| {
+            Ok::<_, Error>(Mutex::new(Document::for_mut_slice(x)?))
+        })?;
+        Ok(())
     }
 }
 
@@ -160,12 +177,17 @@ impl<'a> Exif<'a, OwnedStore> {
 }
 
 impl<'a, S: Storage<'a>> Exif<'a, S> {
-    /// Overwrite stored entry
+    /// Update or insert an entry.
     ///
-    /// The raw size of `value` can only be of the same size or smaller than the
-    /// existing size. Otherwise, an [`Error::WouldIncreaseDataStore`] is
-    /// returned.
+    /// Inserting a missing entry may increase the EXIF buffer size and is only
+    /// supported when the [`Exif`] value owns its buffer. The raw size of an
+    /// existing entry can only stay the same or shrink; otherwise, an
+    /// [`Error::WouldIncreaseDataStore`] is returned.
     pub fn update_entry(&mut self, tag_ifd: TagIfd, value: Typed) -> Result<(), Error> {
+        if self.document(|document| document.entry(tag_ifd).is_none()) {
+            return self.document.insert_entry(tag_ifd, value);
+        }
+
         self.document(|document| {
             let data = value.serialize(document.endieness);
             let new_data_store = data.len() > document.index_size;
@@ -239,6 +261,12 @@ impl<'a, S: Storage<'a>> Exif<'a, S> {
         tag_ifd: TagIfd,
         value: Typed,
     ) -> Result<Vec<(usize, u8)>, Error> {
+        if self.document(|document| document.entry(tag_ifd).is_none()) {
+            return Err(Error::other(
+                "Cannot represent insertion in an in-place update diff.",
+            ));
+        }
+
         let serialized_old = self.serialize()?;
         self.update_entry(tag_ifd, value)?;
         let serialized_new = self.serialize()?;
